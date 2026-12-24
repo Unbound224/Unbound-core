@@ -17,6 +17,7 @@ export type ApiErrorCode =
   | 'CHALLENGE_INVALID'
   | 'MFA_REQUIRED'
   | 'PAYLOAD_TOO_LARGE'
+  | 'RATE_LIMITED'
   | 'INTERNAL';
 
 const STATUS: Record<ApiErrorCode, number> = {
@@ -38,6 +39,7 @@ const STATUS: Record<ApiErrorCode, number> = {
   CHALLENGE_INVALID: 401,
   MFA_REQUIRED: 401,
   PAYLOAD_TOO_LARGE: 413,
+  RATE_LIMITED: 429,
   INTERNAL: 500,
 };
 

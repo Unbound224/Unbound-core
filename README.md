@@ -37,9 +37,9 @@ Unbound is a Testnet prototype. It has had no security audit and holds no real f
 | Auth: wallet challenge and verify for consumers; scrypt passwords with lockout for merchants and admins; admin TOTP MFA | Built and unit tested; MFA has no enrolment UI yet |
 | Reconciliation consumer, disputes, audit trail, maintenance jobs with run-now, single-flight lease lock | Built and tested |
 | Durable SQLite behind a `Storage` port, migrations, restart tests | Built (interim store, not for scale) |
-| OpenAPI 3.1 snapshot, CORS with exact origins | Built, snapshot-tested |
+| OpenAPI 3.1 snapshot, CORS with exact origins, per-IP token-bucket rate limiting on unauthenticated routes | Built, snapshot-tested |
 | Hosted instance | Free Render instance (development entrypoint, SQLite resets on redeploy): `https://unbound-core.onrender.com/v1/assets` |
-| PostgreSQL, queues, rate limiting beyond login lockout, email verification, Docker image run, external audit | Not done |
+| PostgreSQL, queues, distributed rate-limit store, email verification, Docker image run, external audit | Not done |
 
 The run details and every transaction link are in [`Unbound-stellar/docs/DEPLOYMENT.md`](https://github.com/Unbound224/Unbound-stellar/blob/main/docs/DEPLOYMENT.md).
 Core starts only with `APP_ENV=development`; there is no hardened production mode yet.

@@ -5,6 +5,7 @@ import type { Actor } from '../common/auth.js';
 import { ApiError } from '../common/errors.js';
 import { requireRole } from '../common/auth.js';
 import { allowOrigin, CORS_ALLOWED_HEADERS, CORS_ALLOWED_METHODS, CORS_MAX_AGE_SECS, type CorsPolicy } from './cors.js';
+import { resolveClientIp, TokenBucketLimiter, type RateLimitPolicy } from './rate-limit.js';
 
 const MAX_BODY = 64 * 1024;
 
@@ -20,6 +21,8 @@ interface Ctx {
 }
 type Handler = (c: Ctx) => Promise<{ status: number; body: unknown }>;
 interface Route {
+  id?: string;
+  unauthenticated?: boolean;
   method: string;
   pattern: RegExp;
   handler: Handler;
@@ -58,6 +61,8 @@ const str = (o: Record<string, unknown>, k: string): string => {
 const routes: Route[] = [
   { method: 'POST', pattern: /^\/v1\/merchants\/apply$/, handler: async (c) => ok(await c.app.issuers.apply(c.actor, c.body, c.requestId), 201) },
   {
+    id: 'GET /v1/assets',
+    unauthenticated: true,
     method: 'GET',
     pattern: /^\/v1\/assets$/,
     handler: async (c) => {
@@ -66,14 +71,18 @@ const routes: Route[] = [
       return ok({ assets: list.map(publicAsset) });
     },
   },
-  { method: 'GET', pattern: /^\/v1\/targets$/, handler: async (c) => ok({ targets: await c.app.issuers.listTargets() }) },
-  { method: 'GET', pattern: /^\/v1\/assets\/([\w-]+)$/, handler: async (c) => ok(publicAsset(await c.app.issuers.getAsset(c.params[0]!))) },
+  { id: 'GET /v1/targets', unauthenticated: true, method: 'GET', pattern: /^\/v1\/targets$/, handler: async (c) => ok({ targets: await c.app.issuers.listTargets() }) },
+  { id: 'GET /v1/assets/:id', unauthenticated: true, method: 'GET', pattern: /^\/v1\/assets\/([\w-]+)$/, handler: async (c) => ok(publicAsset(await c.app.issuers.getAsset(c.params[0]!))) },
   {
+    id: 'POST /v1/wallets/challenge',
+    unauthenticated: true,
     method: 'POST',
     pattern: /^\/v1\/wallets\/challenge$/,
     handler: async (c) => ok(await c.app.wallets.createChallenge(str(asObj(c.body), 'publicKey'))),
   },
   {
+    id: 'POST /v1/wallets/verify',
+    unauthenticated: true,
     method: 'POST',
     pattern: /^\/v1\/wallets\/verify$/,
     handler: async (c) => {
@@ -159,13 +168,15 @@ const routes: Route[] = [
     handler: async (c) => ok(publicRedemption(await c.app.redemption.submitEscrowAction(c.actor, c.params[0]!, str(asObj(c.body), 'signedXdr'), c.requestId), c.app.clock.now()), 202),
   },
   {
+    id: 'POST /v1/auth/register',
+    unauthenticated: true,
     method: 'POST',
     pattern: /^\/v1\/auth\/register$/,
     handler: async (c) => ok(await c.app.auth.registerMerchant(c.body, c.requestId), 201),
   },
-  { method: 'POST', pattern: /^\/v1\/auth\/password-reset$/, handler: async (c) => ok(await c.app.auth.requestPasswordReset(c.body, c.requestId), 202) },
-  { method: 'POST', pattern: /^\/v1\/auth\/password-reset\/confirm$/, handler: async (c) => ok(await c.app.auth.confirmPasswordReset(c.body, c.requestId)) },
-  { method: 'POST', pattern: /^\/v1\/auth\/login$/, handler: async (c) => ok(await c.app.auth.login(c.body, c.requestId)) },
+  { id: 'POST /v1/auth/password-reset', unauthenticated: true, method: 'POST', pattern: /^\/v1\/auth\/password-reset$/, handler: async (c) => ok(await c.app.auth.requestPasswordReset(c.body, c.requestId), 202) },
+  { id: 'POST /v1/auth/password-reset/confirm', unauthenticated: true, method: 'POST', pattern: /^\/v1\/auth\/password-reset\/confirm$/, handler: async (c) => ok(await c.app.auth.confirmPasswordReset(c.body, c.requestId)) },
+  { id: 'POST /v1/auth/login', unauthenticated: true, method: 'POST', pattern: /^\/v1\/auth\/login$/, handler: async (c) => ok(await c.app.auth.login(c.body, c.requestId)) },
   { method: 'POST', pattern: /^\/v1\/auth\/mfa\/enroll$/, handler: async (c) => ok(await c.app.auth.enrollMfa(c.actor, c.requestId), 201) },
   { method: 'POST', pattern: /^\/v1\/auth\/mfa\/activate$/, handler: async (c) => ok(await c.app.auth.activateMfa(c.actor, c.body, c.requestId)) },
   { method: 'POST', pattern: /^\/v1\/auth\/mfa\/disable$/, handler: async (c) => ok(await c.app.auth.disableMfa(c.actor, c.body, c.requestId)) },
@@ -318,21 +329,24 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
 export interface HttpServerOptions {
   /** CORS for browser clients; omitted = no CORS headers (same-origin only). */
   cors?: CorsPolicy;
+  /** Per-IP token-bucket rate limit for unauthenticated routes; `false` disables limiting. */
+  rateLimit?: RateLimitPolicy | false;
 }
 
 export function createHttpServer(app: App, opts: HttpServerOptions = {}): Server {
-  return createServer((req, res) => void handle(app, req, res, opts));
+  const limiter = opts.rateLimit === false ? undefined : new TokenBucketLimiter(opts.rateLimit ?? {}, app.clock);
+  return createServer((req, res) => void handle(app, req, res, opts, limiter));
 }
 
-async function handle(app: App, req: IncomingMessage, res: ServerResponse, opts: HttpServerOptions): Promise<void> {
+async function handle(app: App, req: IncomingMessage, res: ServerResponse, opts: HttpServerOptions, limiter?: TokenBucketLimiter): Promise<void> {
   const inbound = req.headers['x-request-id'];
   const requestId = typeof inbound === 'string' && /^[\w.-]{1,64}$/.test(inbound) ? inbound : `req_${randomUUID().replaceAll('-', '')}`;
   const allowed = allowOrigin(opts.cors, typeof req.headers.origin === 'string' ? req.headers.origin : undefined);
   const cors: Record<string, string> = opts.cors
     ? { vary: 'Origin', ...(allowed ? { 'access-control-allow-origin': allowed, 'access-control-expose-headers': 'x-request-id' } : {}) }
     : {};
-  const send = (status: number, body: unknown) => {
-    res.writeHead(status, { 'content-type': 'application/json', 'x-request-id': requestId, 'cache-control': 'no-store', ...cors });
+  const send = (status: number, body: unknown, extraHeaders: Record<string, string> = {}) => {
+    res.writeHead(status, { 'content-type': 'application/json', 'x-request-id': requestId, 'cache-control': 'no-store', ...cors, ...extraHeaders });
     res.end(JSON.stringify(body));
   };
   if (req.method === 'OPTIONS') {
@@ -355,6 +369,14 @@ async function handle(app: App, req: IncomingMessage, res: ServerResponse, opts:
     if (matches.length === 0) throw new ApiError('NOT_FOUND', 'route not found');
     const hit = matches.find((x) => x.r.method === req.method);
     if (!hit) throw new ApiError('VALIDATION_FAILED', 'method not allowed for this route');
+    if (limiter) {
+      const routeKey = hit.r.id ?? `${hit.r.method} ${url.pathname}`;
+      const decision = limiter.consume(routeKey, Boolean(hit.r.unauthenticated), resolveClientIp(req, limiter.trustProxy));
+      if (!decision.allowed) {
+        req.resume();
+        return send(429, { error: { code: 'RATE_LIMITED', message: 'too many requests', requestId } }, { 'retry-after': String(decision.retryAfterSecs) });
+      }
+    }
     const auth = req.headers.authorization;
     const token = auth?.startsWith('Bearer ') ? auth.slice(7) : undefined;
     const ik = req.headers['idempotency-key'];
